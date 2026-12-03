@@ -1,0 +1,902 @@
+name: Build SpeedShare
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create files
+        run: |
+          mkdir -p SpeedShare/app
+          cat > SpeedShare/app/build.gradle <<'SS_END'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.speedshare.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.speedshare.app'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              lint { checkReleaseBuilds false; abortOnError false }
+          }
+          dependencies { implementation 'com.journeyapps:zxing-android-embedded:4.3.0' }
+          SS_END
+          mkdir -p SpeedShare/app/src/main
+          cat > SpeedShare/app/src/main/AndroidManifest.xml <<'SS_END'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+              <uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/>
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation"/>
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+              <uses-feature android:name="android.hardware.camera" android:required="false"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+              </queries>
+              <application android:label="Speed Share" android:icon="@drawable/icon" android:supportsRtl="true"
+                  android:largeHeap="true" android:theme="@style/App">
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
+                      android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          SS_END
+          mkdir -p SpeedShare/app/src/main/java/com/speedshare/app
+          cat > SpeedShare/app/src/main/java/com/speedshare/app/MainActivity.java <<'SS_END'
+          package com.speedshare.app;
+
+          import android.Manifest;
+          import android.animation.ObjectAnimator;
+          import android.animation.PropertyValuesHolder;
+          import android.animation.ValueAnimator;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.PendingIntent;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.database.Cursor;
+          import android.graphics.*;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.location.LocationManager;
+          import android.net.*;
+          import android.net.wifi.WifiManager;
+          import android.net.wifi.WifiNetworkSpecifier;
+          import android.net.wifi.p2p.*;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.provider.OpenableColumns;
+          import android.provider.Settings;
+          import android.text.Editable;
+          import android.text.TextWatcher;
+          import android.view.*;
+          import android.webkit.MimeTypeMap;
+          import android.widget.*;
+          import com.google.zxing.BarcodeFormat;
+          import com.google.zxing.common.BitMatrix;
+          import com.google.zxing.qrcode.QRCodeWriter;
+          import com.google.zxing.integration.android.IntentIntegrator;
+          import com.google.zxing.integration.android.IntentResult;
+          import java.io.*;
+          import java.net.*;
+          import java.security.SecureRandom;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              static final int MINT = 0xFF4DFFD2, BLUE = 0xFF6C7BFF, PINK = 0xFFFF8FE0, DARK = 0xFF0B0B24, CARD = 0x1AFFFFFF;
+              static final int REQ_PERM = 1, REQ_FILES = 2;
+              static final String INSTALL_ACTION = "com.speedshare.app.INSTALL";
+
+              static final class AppItem { String label, pkg; Drawable icon; long size; List<File> apks = new ArrayList<>(); }
+              static final class Picked { Uri uri; String name; long size; }
+
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private final List<AppItem> apps = new ArrayList<>(), shown = new ArrayList<>();
+              private final Set<String> selected = new HashSet<>();
+              private final List<Picked> files = new ArrayList<>();
+              private BaseAdapter adapter;
+              private Button sendButton;
+              private EditText search;
+              private TextView status, percent, detail;
+              private ProgressBar bar;
+
+              private WifiP2pManager p2p;
+              private WifiP2pManager.Channel channel;
+              private ServerSocket server;
+              private Socket socket;
+              private ConnectivityManager.NetworkCallback netCallback;
+              private WifiManager.WifiLock wifiLock;
+              private volatile int session;       // با هر لغو عوض می‌شود
+              private Runnable afterPermission;
+              private boolean home = true;
+              private long startTime, lastUi;
+
+              @Override public void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().getDecorView().setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  showHome();
+              }
+
+              // ---------- اجزای ظاهر ----------
+              int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+              GradientDrawable shape(int radius, int... colors) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setCornerRadius(dp(radius));
+                  if (colors.length == 1) g.setColor(colors[0]);
+                  else { g.setColors(colors); g.setOrientation(GradientDrawable.Orientation.TL_BR); }
+                  return g;
+              }
+
+              TextView text(String s, int sp, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(s); t.setTextSize(sp); t.setTextColor(color); t.setGravity(Gravity.CENTER);
+                  t.setPadding(dp(4), dp(6), dp(4), dp(6));
+                  return t;
+              }
+
+              Button button(String s, int textColor, View.OnClickListener l, int... colors) {
+                  Button x = new Button(this);
+                  x.setText(s); x.setTextSize(18); x.setTypeface(Typeface.DEFAULT_BOLD); x.setTextColor(textColor);
+                  x.setAllCaps(false); x.setBackground(shape(28, colors)); x.setStateListAnimator(null);
+                  x.setPadding(dp(12), dp(14), dp(12), dp(14));
+                  x.setOnClickListener(l);
+                  return x;
+              }
+
+              LinearLayout.LayoutParams lp(int w, int h, int top) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, h);
+                  p.topMargin = dp(top);
+                  return p;
+              }
+
+              LinearLayout screen() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setGravity(Gravity.CENTER_HORIZONTAL);
+                  l.setPadding(dp(20), dp(20), dp(20), dp(20));
+                  l.setBackground(shape(0, 0xFF2A1B6B, DARK, 0xFF05060F));
+                  l.setFitsSystemWindows(true);
+                  setContentView(l);
+                  return l;
+              }
+
+              void showHome() {
+                  stopAll();
+                  home = true;
+                  LinearLayout l = screen();
+                  l.addView(text("Speed Share", 32, Color.WHITE));
+                  l.addView(text("انتقال برنامه و فایل، بدون اینترنت", 15, 0xFFB9C0E4));
+
+                  FrameLayout radar = new FrameLayout(this);
+                  for (int i = 0; i < 2; i++) {
+                      View ring = new View(this);
+                      GradientDrawable g = new GradientDrawable();
+                      g.setShape(GradientDrawable.OVAL);
+                      g.setStroke(dp(2), i == 0 ? MINT : PINK);
+                      ring.setBackground(g);
+                      radar.addView(ring, new FrameLayout.LayoutParams(dp(190), dp(190), Gravity.CENTER));
+                      ObjectAnimator a = ObjectAnimator.ofPropertyValuesHolder(ring,
+                              PropertyValuesHolder.ofFloat(View.SCALE_X, .5f, 1.3f),
+                              PropertyValuesHolder.ofFloat(View.SCALE_Y, .5f, 1.3f),
+                              PropertyValuesHolder.ofFloat(View.ALPHA, 1f, 0f));
+                      a.setDuration(3000); a.setStartDelay(i * 1500L); a.setRepeatCount(ValueAnimator.INFINITE);
+                      ring.setAlpha(0f);
+                      a.start();
+                  }
+                  ImageView logo = new ImageView(this);
+                  logo.setImageResource(R.drawable.icon);
+                  radar.addView(logo, new FrameLayout.LayoutParams(dp(120), dp(120), Gravity.CENTER));
+                  l.addView(radar, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  l.addView(button("ارسال  ↑", 0xFF04202A, v -> withPermissions(new String[0], this::showPicker), MINT, 0xFF17B9E6), lp(-1, dp(84), 8));
+                  l.addView(button("دریافت  ↓", 0xFF1B0730, v -> withPermissions(wifiPermissions(), this::startReceive), PINK, 0xFF9B7BFF), lp(-1, dp(84), 14));
+              }
+
+              // ---------- اجازه‌ها ----------
+              String[] wifiPermissions() {
+                  if (Build.VERSION.SDK_INT >= 33) return new String[]{Manifest.permission.NEARBY_WIFI_DEVICES};
+                  return new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION};
+              }
+
+              void withPermissions(String[] perms, Runnable then) {
+                  for (String p : perms) {
+                      if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
+                          afterPermission = then;
+                          requestPermissions(perms, REQ_PERM);
+                          return;
+                      }
+                  }
+                  then.run();
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+                  super.onRequestPermissionsResult(code, perms, results);
+                  if (code != REQ_PERM) { return; }
+                  boolean ok = results.length > 0;
+                  for (int r : results) ok &= r == PackageManager.PERMISSION_GRANTED;
+                  if (ok && afterPermission != null) afterPermission.run();
+                  else new AlertDialog.Builder(this).setMessage("برای کار کردن برنامه باید اجازه را بدهی.")
+                          .setPositiveButton("تنظیمات", (d, w) -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                  Uri.parse("package:" + getPackageName()))))
+                          .setNegativeButton("بستن", null).show();
+              }
+
+              boolean radiosReady() {
+                  WifiManager w = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                  if (!w.isWifiEnabled()) {
+                      toast("اول وای‌فای را روشن کن");
+                      startActivity(new Intent(Settings.Panel.ACTION_WIFI));
+                      return false;
+                  }
+                  if (Build.VERSION.SDK_INT < 33 && !((LocationManager) getSystemService(LOCATION_SERVICE)).isProviderEnabled(LocationManager.GPS_PROVIDER)
+                          && !((LocationManager) getSystemService(LOCATION_SERVICE)).isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                      toast("اول موقعیت مکانی (Location) را روشن کن");
+                      startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+                      return false;
+                  }
+                  return true;
+              }
+
+              void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+              // ---------- انتخاب برنامه و فایل ----------
+              void showPicker() {
+                  stopAll();
+                  home = false;
+                  selected.clear(); files.clear(); shown.clear();
+                  LinearLayout l = screen();
+                  l.addView(text("چی می‌فرستی؟", 24, Color.WHITE));
+                  search = new EditText(this);
+                  search.setHint("جست‌وجوی برنامه...");
+                  search.setSingleLine(true);
+                  search.setTextColor(Color.WHITE); search.setHintTextColor(0xFFB9C0E4);
+                  search.setBackground(shape(20, CARD));
+                  search.setPadding(dp(18), dp(14), dp(18), dp(14));
+                  l.addView(search, lp(-1, -2, 8));
+                  status = text("در حال خواندن برنامه‌ها...", 14, 0xFFB9C0E4);
+                  l.addView(status);
+
+                  adapter = new BaseAdapter() {
+                      public int getCount() { return shown.size(); }
+                      public Object getItem(int i) { return shown.get(i); }
+                      public long getItemId(int i) { return i; }
+                      public View getView(int i, View old, ViewGroup parent) {
+                          AppItem a = shown.get(i);
+                          boolean on = selected.contains(a.pkg);
+                          LinearLayout row = new LinearLayout(MainActivity.this);
+                          row.setGravity(Gravity.CENTER_VERTICAL);
+                          row.setPadding(dp(14), dp(12), dp(14), dp(12));
+                          GradientDrawable g = shape(20, on ? 0x334DFFD2 : CARD);
+                          if (on) g.setStroke(dp(2), MINT);
+                          row.setBackground(g);
+                          ImageView icon = new ImageView(MainActivity.this);
+                          icon.setImageDrawable(a.icon);
+                          row.addView(icon, new LinearLayout.LayoutParams(dp(50), dp(50)));
+                          TextView name = text(a.label + "\n" + sizeText(a.size), 15, Color.WHITE);
+                          name.setGravity(Gravity.START);
+                          name.setPadding(dp(14), 0, dp(14), 0);
+                          row.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+                          row.addView(text(on ? "✓" : "", 24, MINT));
+                          return row;
+                      }
+                  };
+                  ListView list = new ListView(this);
+                  list.setAdapter(adapter);
+                  list.setDivider(null);
+                  list.setDividerHeight(dp(8));
+                  list.setOnItemClickListener((p, v, i, id) -> {
+                      String pkg = shown.get(i).pkg;
+                      if (!selected.remove(pkg)) selected.add(pkg);
+                      adapter.notifyDataSetChanged();
+                      updateSendButton();
+                  });
+                  l.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  l.addView(button("+ عکس، ویدیو و فایل", Color.WHITE, v -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
+                              .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                      startActivityForResult(i, REQ_FILES);
+                  }, CARD), lp(-1, -2, 8));
+                  sendButton = button("", DARK, v -> {
+                      if (selected.isEmpty() && files.isEmpty()) { toast("اول چیزی انتخاب کن"); return; }
+                      withPermissions(new String[]{Manifest.permission.CAMERA}, this::scan);
+                  }, MINT, 0xFF8FA2FF, PINK);
+                  l.addView(sendButton, lp(-1, -2, 8));
+                  updateSendButton();
+
+                  search.addTextChangedListener(new TextWatcher() {
+                      public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                      public void onTextChanged(CharSequence s, int a, int b, int c) { filter(); }
+                      public void afterTextChanged(Editable e) {}
+                  });
+                  loadApps();
+              }
+
+              void loadApps() {
+                  final TextView st = status;
+                  new Thread(() -> {
+                      PackageManager pm = getPackageManager();
+                      Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                      Map<String, AppItem> found = new HashMap<>();
+                      for (ResolveInfo r : pm.queryIntentActivities(main, 0)) {
+                          ApplicationInfo info = r.activityInfo.applicationInfo;
+                          if (found.containsKey(info.packageName)) continue;
+                          AppItem a = new AppItem();
+                          a.pkg = info.packageName;
+                          a.label = info.loadLabel(pm).toString();
+                          a.icon = info.loadIcon(pm);
+                          a.apks.add(new File(info.sourceDir));
+                          if (info.splitSourceDirs != null) for (String s : info.splitSourceDirs) a.apks.add(new File(s));
+                          for (File f : a.apks) a.size += f.length();
+                          found.put(a.pkg, a);
+                      }
+                      List<AppItem> result = new ArrayList<>(found.values());
+                      result.sort((x, y) -> x.label.compareToIgnoreCase(y.label));
+                      ui.post(() -> {
+                          apps.clear(); apps.addAll(result);
+                          st.setText(result.size() + " برنامه");
+                          if (st == status) filter();
+                      });
+                  }).start();
+              }
+
+              void filter() {
+                  String q = search.getText().toString().trim().toLowerCase();
+                  shown.clear();
+                  for (AppItem a : apps) if (a.label.toLowerCase().contains(q)) shown.add(a);
+                  adapter.notifyDataSetChanged();
+              }
+
+              void updateSendButton() {
+                  int n = selected.size() + files.size();
+                  sendButton.setText(n == 0 ? "ارسال (اسکن QR)" : "ارسال " + n + " مورد (اسکن QR)");
+              }
+
+              static String sizeText(long b) {
+                  if (b >= 1L << 30) return String.format(Locale.US, "%.2f GB", b / (double) (1L << 30));
+                  return String.format(Locale.US, "%.1f MB", b / (double) (1L << 20));
+              }
+
+              void scan() {
+                  if (!radiosReady()) return;
+                  IntentIntegrator i = new IntentIntegrator(this);
+                  i.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
+                  i.setPrompt("QR گوشی گیرنده را اسکن کن");
+                  i.setBeepEnabled(false);
+                  i.initiateScan();
+              }
+
+              @Override protected void onActivityResult(int code, int result, Intent data) {
+                  if (code == REQ_FILES) {
+                      if (result != RESULT_OK || data == null) return;
+                      List<Uri> uris = new ArrayList<>();
+                      if (data.getClipData() != null)
+                          for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
+                      else if (data.getData() != null) uris.add(data.getData());
+                      for (Uri u : uris) {
+                          Picked p = new Picked();
+                          p.uri = u; p.name = "file"; p.size = -1;
+                          try (Cursor c = getContentResolver().query(u, null, null, null, null)) {
+                              if (c != null && c.moveToFirst()) {
+                                  p.name = c.getString(c.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME));
+                                  int s = c.getColumnIndex(OpenableColumns.SIZE);
+                                  if (s >= 0 && !c.isNull(s)) p.size = c.getLong(s);
+                              }
+                          } catch (Exception ignored) {}
+                          if (p.size >= 0) files.add(p); else toast("این فایل قابل ارسال نیست: " + p.name);
+                      }
+                      updateSendButton();
+                      return;
+                  }
+                  IntentResult qr = IntentIntegrator.parseActivityResult(code, result, data);
+                  if (qr == null) { super.onActivityResult(code, result, data); return; }
+                  if (qr.getContents() == null) return;
+                  String[] x = qr.getContents().split("\n");
+                  if (x.length != 4 || !x[0].equals("SS1")) { toast("این QR مال Speed Share نیست"); return; }
+                  startSend(x[1], x[2], x[3]);
+              }
+
+              // ---------- صفحه انتقال ----------
+              void showProgress(String title) {
+                  home = false;
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  LinearLayout l = screen();
+                  l.setGravity(Gravity.CENTER);
+                  status = text(title, 20, Color.WHITE);
+                  percent = text("۰٪", 64, MINT);
+                  bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  bar.setMax(1000);
+                  detail = text("", 16, 0xFFB9C0E4);
+                  l.addView(status); l.addView(percent);
+                  l.addView(bar, lp(-1, dp(24), 12));
+                  l.addView(detail);
+                  l.addView(button("لغو", 0xFFFF9AA5, v -> showHome(), CARD), lp(-1, -2, 32));
+              }
+
+              Transfer.Progress progress(int id) {
+                  startTime = 0; lastUi = 0;
+                  return (done, total, name) -> {
+                      long now = SystemClock.elapsedRealtime();
+                      if (startTime == 0) startTime = now;
+                      if (now - lastUi < 200 && done < total) return;
+                      lastUi = now;
+                      double speed = done / Math.max(0.2, (now - startTime) / 1000.0);
+                      ui.post(() -> {
+                          if (id != session) return;
+                          int k = total == 0 ? 1000 : (int) (done * 1000 / total);
+                          bar.setProgress(k);
+                          percent.setText(k / 10 + "%");
+                          status.setText(name);
+                          detail.setText(sizeText(done) + " / " + sizeText(total) + "\n" + sizeText((long) speed) + "/s");
+                      });
+                  };
+              }
+
+              void lockWifi() {
+                  WifiManager w = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                  wifiLock = w.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "speedshare");
+                  wifiLock.acquire();
+              }
+
+              void fail(int id, String message) {
+                  ui.post(() -> {
+                      if (id != session) return;
+                      showHome();
+                      new AlertDialog.Builder(this).setTitle("نشد 😕").setMessage(message).setPositiveButton("باشه", null).show();
+                  });
+              }
+
+              // ---------- گیرنده: ساخت شبکه و QR ----------
+              void startReceive() {
+                  if (!radiosReady()) return;
+                  stopAll();
+                  home = false;
+                  final int id = session;
+                  LinearLayout l = screen();
+                  l.setGravity(Gravity.CENTER);
+                  TextView info = text("در حال ساخت شبکه...", 18, Color.WHITE);
+                  ImageView qr = new ImageView(this);
+                  l.addView(info);
+                  l.addView(qr, lp(dp(280), dp(280), 20));
+                  l.addView(button("لغو", 0xFFFF9AA5, v -> showHome(), CARD), lp(-1, -2, 32));
+
+                  SecureRandom r = new SecureRandom();
+                  String ssid = "DIRECT-ss-" + (1000 + r.nextInt(9000));
+                  String pass = Long.toHexString(r.nextLong() | (1L << 62));
+                  String token = Long.toHexString(r.nextLong());
+                  p2p = (WifiP2pManager) getSystemService(WIFI_P2P_SERVICE);
+                  if (p2p == null) { fail(id, "این گوشی Wi-Fi Direct ندارد"); return; }
+                  channel = p2p.initialize(this, getMainLooper(), null);
+                  Runnable create = () -> createGroup(id, ssid, pass, token, true, info, qr);
+                  p2p.removeGroup(channel, new WifiP2pManager.ActionListener() {
+                      public void onSuccess() { ui.postDelayed(create, 700); }
+                      public void onFailure(int reason) { create.run(); }
+                  });
+              }
+
+              void createGroup(int id, String ssid, String pass, String token, boolean fast, TextView info, ImageView qr) {
+                  if (id != session) return;
+                  WifiP2pConfig config = new WifiP2pConfig.Builder()
+                          .setNetworkName(ssid).setPassphrase(pass)
+                          .setGroupOperatingBand(fast ? WifiP2pConfig.GROUP_OWNER_BAND_5GHZ : WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
+                          .build();
+                  try {
+                      p2p.createGroup(channel, config, new WifiP2pManager.ActionListener() {
+                          public void onSuccess() {
+                              ui.postDelayed(() -> {
+                                  if (id != session) return;
+                                  qr.setImageBitmap(qrBitmap("SS1\n" + ssid + "\n" + pass + "\n" + token));
+                                  info.setText("فرستنده این QR را اسکن کند 👇" + (fast ? "\n⚡ حالت 5GHz" : ""));
+                                  listen(id, token);
+                              }, 1500);
+                          }
+                          public void onFailure(int reason) {
+                              if (fast) ui.postDelayed(() -> createGroup(id, ssid, pass, token, false, info, qr), 700);
+                              else fail(id, "شبکه ساخته نشد (کد " + reason + "). وای‌فای را خاموش و روشن کن و هات‌اسپات را ببند.");
+                          }
+                      });
+                  } catch (SecurityException e) { fail(id, "اجازه وای‌فای داده نشده"); }
+              }
+
+              Bitmap qrBitmap(String s) {
+                  try {
+                      BitMatrix m = new QRCodeWriter().encode(s, BarcodeFormat.QR_CODE, 600, 600);
+                      Bitmap b = Bitmap.createBitmap(600, 600, Bitmap.Config.RGB_565);
+                      for (int x = 0; x < 600; x++) for (int y = 0; y < 600; y++) b.setPixel(x, y, m.get(x, y) ? DARK : Color.WHITE);
+                      return b;
+                  } catch (Exception e) { throw new RuntimeException(e); }
+              }
+
+              void listen(int id, String token) {
+                  try {
+                      server = new ServerSocket();
+                      server.setReuseAddress(true);
+                      server.setReceiveBufferSize(4 * Transfer.BUF);
+                      server.bind(new InetSocketAddress(Transfer.PORT));
+                  } catch (IOException e) { fail(id, e.getMessage()); return; }
+                  final ServerSocket ss = server;
+                  new Thread(() -> {
+                      final List<String> saved = new ArrayList<>();
+                      final Map<Integer, List<File>> received = new HashMap<>();
+                      final List<String> appNames = new ArrayList<>();
+                      final List<List<File>> appFiles = new ArrayList<>();
+                      final File base = new File(getCacheDir(), "in");
+                      delete(base);
+                      final Uri[] pending = new Uri[1];
+                      try {
+                          while (id == session) {
+                              try (Socket s = ss.accept()) {
+                                  socket = s;
+                                  s.setSoTimeout(10000);
+                                  Transfer.Progress p = progress(id);
+                                  final boolean[] shownScreen = {false};
+                                  Transfer.Target target = new Transfer.Target() {
+                                      public OutputStream open(boolean isApp, int item, String itemName, String fileName) throws IOException {
+                                          if (!shownScreen[0]) {
+                                              shownScreen[0] = true;
+                                              ui.post(() -> { if (id == session) { showProgress("در حال دریافت..."); lockWifi(); } });
+                                          }
+                                          if (isApp) {
+                                              File dir = new File(base, "app" + item);
+                                              dir.mkdirs();
+                                              File f = new File(dir, fileName);
+                                              received.computeIfAbsent(item, k -> new ArrayList<>()).add(f);
+                                              return new FileOutputStream(f);
+                                          }
+                                          ContentValues v = new ContentValues();
+                                          v.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+                                          String ext = fileName.substring(fileName.lastIndexOf('.') + 1).toLowerCase();
+                                          String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                                          v.put(MediaStore.MediaColumns.MIME_TYPE, mime == null ? "application/octet-stream" : mime);
+                                          v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/SpeedShare");
+                                          v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                                          pending[0] = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                                          if (pending[0] == null) throw new IOException("ذخیره فایل ممکن نشد");
+                                          return getContentResolver().openOutputStream(pending[0]);
+                                      }
+                                      public void finished(boolean isApp, int item, String itemName) {
+                                          if (isApp) { appNames.add(itemName); appFiles.add(received.get(item)); }
+                                          else {
+                                              ContentValues v = new ContentValues();
+                                              v.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                                              getContentResolver().update(pending[0], v, null, null);
+                                              pending[0] = null;
+                                              saved.add(itemName);
+                                          }
+                                      }
+                                  };
+                                  if (Transfer.receive(s, token, target, p)) {
+                                      Thread.sleep(1000); // تا تأیید به فرستنده برسد
+                                      ui.post(() -> { if (id == session) showReceived(appNames, appFiles, saved); });
+                                      return;
+                                  }
+                              }
+                          }
+                      } catch (Exception e) {
+                          if (pending[0] != null) getContentResolver().delete(pending[0], null, null);
+                          fail(id, "دریافت قطع شد: " + e.getMessage());
+                      }
+                  }).start();
+              }
+
+              static void delete(File f) {
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) delete(k);
+                  f.delete();
+              }
+
+              void showReceived(List<String> appNames, List<List<File>> appFiles, List<String> saved) {
+                  stopAll();
+                  home = false;
+                  LinearLayout l = screen();
+                  l.addView(text("رسید! 🎉", 30, MINT));
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  for (int i = 0; i < appNames.size(); i++) {
+                      List<File> apks = appFiles.get(i);
+                      box.addView(button("نصب " + appNames.get(i), 0xFF04202A, v -> install(apks), MINT, 0xFF17B9E6), lp(-1, -2, 10));
+                  }
+                  for (String f : saved) box.addView(text("✓ " + f, 15, Color.WHITE));
+                  if (!saved.isEmpty()) box.addView(text("فایل‌ها در پوشه Download/SpeedShare هستند", 13, 0xFFB9C0E4));
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  l.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+                  l.addView(button("خانه", Color.WHITE, v -> showHome(), CARD), lp(-1, -2, 10));
+              }
+
+              // ---------- نصب برنامه دریافتی ----------
+              void install(List<File> apks) {
+                  if (!getPackageManager().canRequestPackageInstalls()) {
+                      toast("اجازه نصب را روشن کن، بعد برگرد و دوباره «نصب» را بزن");
+                      startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                      return;
+                  }
+                  toast("در حال آماده‌سازی نصب...");
+                  new Thread(() -> {
+                      try {
+                          PackageInstaller pi = getPackageManager().getPackageInstaller();
+                          int sid = pi.createSession(new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL));
+                          try (PackageInstaller.Session s = pi.openSession(sid)) {
+                              byte[] buf = new byte[Transfer.BUF];
+                              for (File f : apks) {
+                                  try (InputStream in = new FileInputStream(f); OutputStream out = s.openWrite(f.getName(), 0, f.length())) {
+                                      int n;
+                                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                                      s.fsync(out);
+                                  }
+                              }
+                              Intent back = new Intent(this, MainActivity.class).setAction(INSTALL_ACTION);
+                              int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+                              s.commit(PendingIntent.getActivity(this, sid, back, flags).getIntentSender());
+                          }
+                      } catch (Exception e) { ui.post(() -> toast("نصب نشد: " + e.getMessage())); }
+                  }).start();
+              }
+
+              @Override protected void onNewIntent(Intent i) {
+                  super.onNewIntent(i);
+                  if (!INSTALL_ACTION.equals(i.getAction())) return;
+                  int st = i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                  if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) startActivity((Intent) i.getParcelableExtra(Intent.EXTRA_INTENT));
+                  else if (st == PackageInstaller.STATUS_SUCCESS) toast("نصب شد ✅");
+                  else toast("نصب نشد: " + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+              }
+
+              // ---------- فرستنده: اتصال و ارسال ----------
+              List<Transfer.Item> buildItems() {
+                  List<Transfer.Item> items = new ArrayList<>();
+                  for (AppItem a : apps) {
+                      if (!selected.contains(a.pkg)) continue;
+                      Transfer.Item item = new Transfer.Item(true, a.label);
+                      for (File f : a.apks) item.parts.add(new Transfer.Part(f.getName(), f.length(), () -> new FileInputStream(f)));
+                      items.add(item);
+                  }
+                  for (Picked p : files) {
+                      Transfer.Item item = new Transfer.Item(false, p.name);
+                      item.parts.add(new Transfer.Part(p.name, p.size, () -> getContentResolver().openInputStream(p.uri)));
+                      items.add(item);
+                  }
+                  return items;
+              }
+
+              void startSend(String ssid, String pass, String token) {
+                  List<Transfer.Item> items = buildItems();
+                  stopAll();
+                  final int id = session;
+                  showProgress("در حال اتصال... اگر پنجره‌ای آمد، «اتصال» را بزن");
+                  lockWifi();
+                  ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                  NetworkRequest request = new NetworkRequest.Builder()
+                          .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                          .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                          .setNetworkSpecifier(new WifiNetworkSpecifier.Builder().setSsid(ssid).setWpa2Passphrase(pass).build())
+                          .build();
+                  netCallback = new ConnectivityManager.NetworkCallback() {
+                      private boolean started;
+                      @Override public void onAvailable(Network network) {
+                          if (started) return;
+                          started = true;
+                          new Thread(() -> {
+                              try (Socket s = connect(network, id)) {
+                                  socket = s;
+                                  Transfer.send(s, token, items, progress(id));
+                                  ui.post(() -> {
+                                      if (id != session) return;
+                                      showHome();
+                                      new AlertDialog.Builder(MainActivity.this).setTitle("ارسال شد 🚀").setPositiveButton("باشه", null).show();
+                                  });
+                              } catch (Exception e) { fail(id, "ارسال قطع شد: " + e.getMessage()); }
+                          }).start();
+                      }
+                      @Override public void onUnavailable() { fail(id, "وصل نشد. دو گوشی را نزدیک کن و دوباره امتحان کن."); }
+                  };
+                  cm.requestNetwork(request, netCallback, 60000);
+              }
+
+              Socket connect(Network network, int id) throws Exception {
+                  IOException last = new IOException("لغو شد");
+                  for (int i = 0; i < 20 && id == session; i++) {
+                      Socket s = network.getSocketFactory().createSocket();
+                      try {
+                          s.setSendBufferSize(4 * Transfer.BUF);
+                          s.connect(new InetSocketAddress("192.168.49.1", Transfer.PORT), 3000);
+                          return s;
+                      } catch (IOException e) { last = e; s.close(); Thread.sleep(500); }
+                  }
+                  throw last;
+              }
+
+              // ---------- پاک‌سازی ----------
+              void stopAll() {
+                  session++;
+                  getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  try { if (server != null) server.close(); } catch (IOException ignored) {}
+                  try { if (socket != null) socket.close(); } catch (IOException ignored) {}
+                  server = null; socket = null;
+                  if (netCallback != null) {
+                      ((ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE)).unregisterNetworkCallback(netCallback);
+                      netCallback = null;
+                  }
+                  if (p2p != null && channel != null) p2p.removeGroup(channel, null);
+                  p2p = null; channel = null;
+                  if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+                  wifiLock = null;
+              }
+
+              @Override public void onBackPressed() { if (home) super.onBackPressed(); else showHome(); }
+
+              @Override protected void onDestroy() { stopAll(); super.onDestroy(); }
+          }
+          SS_END
+          mkdir -p SpeedShare/app/src/main/java/com/speedshare/app
+          cat > SpeedShare/app/src/main/java/com/speedshare/app/Transfer.java <<'SS_END'
+          package com.speedshare.app;
+
+          import java.io.*;
+          import java.net.Socket;
+          import java.util.*;
+
+          /** پروتکل ساده انتقال روی یک اتصال TCP */
+          final class Transfer {
+              static final int PORT = 8988;
+              static final int BUF = 1024 * 1024;
+
+              interface Source { InputStream open() throws IOException; }
+              interface Progress { void update(long done, long total, String name); }
+              interface Target {
+                  OutputStream open(boolean isApp, int item, String itemName, String fileName) throws IOException;
+                  void finished(boolean isApp, int item, String itemName);
+              }
+
+              static final class Part {
+                  final String name; final long size; final Source source;
+                  Part(String name, long size, Source source) { this.name = name; this.size = size; this.source = source; }
+              }
+
+              static final class Item {
+                  final boolean isApp; final String name; final List<Part> parts = new ArrayList<>();
+                  Item(boolean isApp, String name) { this.isApp = isApp; this.name = name; }
+              }
+
+              static void send(Socket s, String token, List<Item> items, Progress p) throws IOException {
+                  DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), BUF));
+                  long total = 0, done = 0;
+                  for (Item i : items) for (Part part : i.parts) total += part.size;
+                  out.writeUTF(token);
+                  out.writeLong(total);
+                  out.writeInt(items.size());
+                  byte[] buf = new byte[BUF];
+                  for (Item i : items) {
+                      out.writeBoolean(i.isApp);
+                      out.writeUTF(i.name);
+                      out.writeInt(i.parts.size());
+                      for (Part part : i.parts) {
+                          out.writeUTF(part.name);
+                          out.writeLong(part.size);
+                          long left = part.size;
+                          try (InputStream in = part.source.open()) {
+                              while (left > 0) {
+                                  int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+                                  if (n < 0) throw new IOException("فایل ناقص است: " + part.name);
+                                  out.write(buf, 0, n);
+                                  left -= n; done += n;
+                                  p.update(done, total, i.name);
+                              }
+                          }
+                      }
+                  }
+                  out.flush();
+                  if (s.getInputStream().read() != 1) throw new IOException("گیرنده دریافت را تأیید نکرد");
+              }
+
+              /** اگر رمز اشتباه باشد false برمی‌گرداند */
+              static boolean receive(Socket s, String token, Target target, Progress p) throws IOException {
+                  DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), BUF));
+                  if (!token.equals(in.readUTF())) return false;
+                  s.setSoTimeout(30000);
+                  long total = in.readLong(), done = 0;
+                  int count = in.readInt();
+                  byte[] buf = new byte[BUF];
+                  for (int i = 0; i < count; i++) {
+                      boolean isApp = in.readBoolean();
+                      String name = in.readUTF();
+                      int parts = in.readInt();
+                      for (int k = 0; k < parts; k++) {
+                          String file = new File(in.readUTF()).getName().replaceAll("[\\\\/:*?\"<>|]", "_");
+                          long left = in.readLong();
+                          try (OutputStream out = target.open(isApp, i, name, file)) {
+                              while (left > 0) {
+                                  int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+                                  if (n < 0) throw new EOFException("اتصال قطع شد");
+                                  out.write(buf, 0, n);
+                                  left -= n; done += n;
+                                  p.update(done, total, name);
+                              }
+                          }
+                      }
+                      target.finished(isApp, i, name);
+                  }
+                  s.getOutputStream().write(1);
+                  s.getOutputStream().flush();
+                  return true;
+              }
+          }
+          SS_END
+          mkdir -p SpeedShare/app/src/main/res/drawable
+          cat > SpeedShare/app/src/main/res/drawable/icon.xml <<'SS_END'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
+              android:width="108dp" android:height="108dp" android:viewportWidth="100" android:viewportHeight="100">
+              <path android:pathData="M24,0H76Q100,0 100,24V76Q100,100 76,100H24Q0,100 0,76V24Q0,0 24,0Z">
+                  <aapt:attr name="android:fillColor">
+                      <gradient android:type="linear" android:startX="0" android:startY="0" android:endX="100" android:endY="100"
+                          android:startColor="#4DFFD2" android:centerColor="#6C7BFF" android:endColor="#FF6FD8"/>
+                  </aapt:attr>
+              </path>
+              <path android:pathData="M12,50a38,38 0,1 0,76 0a38,38 0,1 0,-76 0" android:strokeColor="#59FFFFFF" android:strokeWidth="1.5"/>
+              <path android:pathData="M20,50a30,30 0,1 0,60 0a30,30 0,1 0,-60 0" android:fillColor="#0B0B24"/>
+              <path android:pathData="M55,24L35,54H48L45,76L66,44H52Z" android:fillColor="#4DFFD2"/>
+          </vector>
+          SS_END
+          mkdir -p SpeedShare/app/src/main/res/values
+          cat > SpeedShare/app/src/main/res/values/styles.xml <<'SS_END'
+          <resources>
+              <style name="App" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">#0B0B24</item>
+                  <item name="android:statusBarColor">#0B0B24</item>
+                  <item name="android:navigationBarColor">#05060F</item>
+                  <item name="android:colorAccent">#4DFFD2</item>
+              </style>
+          </resources>
+          SS_END
+          mkdir -p SpeedShare
+          cat > SpeedShare/build.gradle <<'SS_END'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          SS_END
+          mkdir -p SpeedShare
+          cat > SpeedShare/gradle.properties <<'SS_END'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          SS_END
+          mkdir -p SpeedShare
+          cat > SpeedShare/settings.gradle <<'SS_END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "SpeedShare"
+          include ':app'
+          SS_END
+      - run: gradle -p SpeedShare assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpeedShare-APK
+          path: SpeedShare/app/build/outputs/apk/debug/app-debug.apk
